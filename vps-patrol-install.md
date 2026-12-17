@@ -1,6 +1,6 @@
 # VPS 只读巡检（档位二：强制命令锁定）安装与验收
 
-状态：草案，供 TANG 审阅。尚未在任何服务器上执行。
+状态：已在多台 VPS 上按本文档安装并验收通过（2026-12-17）。
 配套脚本：`muse-patrol.sh` v1（只读：无写入、无网络调用、无 sudo、不输出 IP/凭据/进程参数）。
 
 ## 安全边界
@@ -55,7 +55,30 @@ sudo chown muse-ro:muse-ro /home/muse-ro/.ssh/authorized_keys
 sudo chmod 0600 /home/muse-ro/.ssh/authorized_keys
 ```
 
-### 4. 本地自测（在 VPS 上）
+### 4. 检查 sshd AllowUsers 白名单（实测最常见的被拒原因）
+
+如果 sshd 配置了 `AllowUsers` 白名单且不含 `muse-ro`，公钥会被直接拒绝
+（`Permission denied (publickey)`），与 authorized_keys 本身无关。先查：
+
+```bash
+sudo sshd -T -C user=muse-ro,host=localhost,addr=127.0.0.1 | grep -Ei 'allowusers|denyusers'
+```
+
+无输出 = 无白名单限制，跳过本节。有 `allowusers` 且不含 `muse-ro` 时，
+定位配置文件并把 `muse-ro` 追加到那一行（保留原有用户）：
+
+```bash
+grep -RIn '^[[:space:]]*AllowUsers' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null
+# 例：AllowUsers debian  →  AllowUsers debian muse-ro
+sudo sshd -t && sudo systemctl reload ssh
+sudo sshd -T -C user=muse-ro,host=localhost,addr=127.0.0.1 | grep -i allowusers
+```
+
+注意：不要断开当前管理员会话；`reload` 不影响已登录连接。AllowUsers 是整机白名单，
+加入后 `muse-ro` 可从任何来源尝试登录，但它无密码、只有受强制命令锁定的公钥能进，
+只读边界不变。
+
+### 5. 本地自测（在 VPS 上）
 
 ```bash
 sudo -u muse-ro /usr/local/bin/muse-patrol.sh
@@ -64,6 +87,14 @@ sudo -u muse-ro /usr/local/bin/muse-patrol.sh
 输出应只有：时间、主机名、运行时长、负载、CPU 数、内存/交换、磁盘占用、
 failed 的 systemd unit 名、监听 TCP 端口号（不含地址）、Top 进程名（不含参数）。
 如不想报端口号，安装前删掉脚本里 listening_tcp_ports 一节。
+
+## 排查：公钥被拒时
+
+按顺序查：①第 4 节 AllowUsers 白名单；②`.ssh` 属主 `muse-ro:muse-ro` + 0700、
+`authorized_keys` 属主 `muse-ro:muse-ro` + 0600、家目录不可被组/其他人写；
+③强制命令整行未断行、引号为半角；④账号密码为 `*` 而非 `!`。
+sshd 拒绝原因看日志：Debian 12 等无 `/var/log/auth.log` 的系统用
+`sudo journalctl -u ssh -n 20 --no-pager | grep -i muse-ro`。
 
 ## 验收标准（接入后由 Muse 配合验证）
 
@@ -74,12 +105,12 @@ failed 的 systemd unit 名、监听 TCP 端口号（不含地址）、Top 进�
 5. 巡检输出不含 IP 地址、凭据、环境变量、进程参数。
 6. 删除 authorized_keys 那一行后，同一把钥匙无法再登录。
 
-## 连接信息与定期巡检的存储说明（需 TANG 决定）
+## 连接信息与定期巡检的存储说明（需主人决定）
 
 - 一次性手动巡检：地址/端口/用户名用完不落盘、不进长期记忆。
 - 定期自动巡检 + 异常提醒：调度任务必须保存地址、端口、用户名才能定时连接，
   这与「不保存节点信息」有冲突。可选：
   A. 只存在巡检任务配置里（不进 MEMORY.md、不进聊天记录之外的文档），撤销时一并删除；
-  B. 不做自动巡检，每次由 TANG 提供地址、手动触发。
+  B. 不做自动巡检，每次由主人提供地址、手动触发。
 - 异常阈值（草案，接入后定）：磁盘占用 ≥85%、内存可用 <10%、load_1m 持续高于 CPU 数、
   出现 failed unit、巡检连接失败。无异常不打扰。
