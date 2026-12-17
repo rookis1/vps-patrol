@@ -1,0 +1,85 @@
+# VPS 只读巡检（档位二：强制命令锁定）安装与验收
+
+状态：草案，供 TANG 审阅。尚未在任何服务器上执行。
+配套脚本：`muse-patrol.sh` v1（只读：无写入、无网络调用、无 sudo、不输出 IP/凭据/进程参数）。
+
+## 安全边界
+
+- 公钥权限 = 它所在账号的权限；只读靠服务器端限制，不靠 Muse 自觉。
+- 专用账号 `muse-ro`：无 sudo、不加入 docker 组（docker 组等同 root）、密码锁定。
+- `authorized_keys` 用 `command="..."` 强制命令：这把钥匙登录后只能跑巡检脚本，
+  拿不到 shell、不能转发端口、不能开 tty。即使客户端请求执行别的命令，也只会得到巡检输出。
+- 脚本必须 root 拥有、`muse-ro` 不可写；否则账号能改脚本，边界失效。
+- 撤销：删掉 `authorized_keys` 里那一行，访问立即失效。
+- v1 不查 Docker 容器（需要 docker 组或 sudo，都会放大权限）、不读日志、不查待更新包。
+  容器若由 systemd 托管，挂掉会出现在 failed_units 里；要查容器状态需另行评估最小权限方案。
+
+## 安装步骤（在 VPS 上以管理员身份执行）
+
+### 1. 建专用账号
+
+```bash
+sudo useradd --create-home --shell /bin/sh muse-ro
+sudo usermod --password '*' muse-ro
+id muse-ro   # 确认 groups 里只有 muse-ro 本身，无 sudo / docker
+```
+
+说明：shell 需为 /bin/sh，sshd 才会执行强制命令；强制命令 + no-pty 保证拿不到交互 shell。
+密码设为 `*` 表示无密码登录（公钥仍可用），不要用 `!`（部分发行版会连公钥一起锁）。
+
+### 2. 从 GitHub 仓库拉取并安装巡检脚本
+
+脚本托管在公开仓库 `rookis1/vps-patrol`，VPS 无需鉴权即可拉取。
+先在浏览器打开仓库审阅 `muse-patrol.sh` 全文，确认后再执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/muse-patrol.sh -o /tmp/muse-patrol.sh
+echo "3909ccb95e46a55948a7a08e9a0b968cdb5122656f8019e761baeeb328cc4c6a  /tmp/muse-patrol.sh" | sha256sum -c -
+sudo install -o root -g root -m 0755 /tmp/muse-patrol.sh /usr/local/bin/muse-patrol.sh
+rm /tmp/muse-patrol.sh
+ls -l /usr/local/bin/muse-patrol.sh
+sudo -u muse-ro test -w /usr/local/bin/muse-patrol.sh && echo "BAD: writable" || echo "OK: not writable"
+```
+
+说明：sha256 校验值对应脚本 v1；脚本升级时仓库与本文档同步更新校验值，
+校验不通过不要安装，先核对仓库最新提交。更新脚本时重复本节即可（8 台同一流程）。
+
+### 3. 写入受限公钥
+
+```bash
+sudo install -d -o muse-ro -g muse-ro -m 0700 /home/muse-ro/.ssh
+sudo tee /home/muse-ro/.ssh/authorized_keys >/dev/null <<'EOF'
+command="/usr/local/bin/muse-patrol.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ/z7Xw82v7l2yZKmUUToZmORpCT41UqGWDNG1A3j97X hatch
+EOF
+sudo chown muse-ro:muse-ro /home/muse-ro/.ssh/authorized_keys
+sudo chmod 0600 /home/muse-ro/.ssh/authorized_keys
+```
+
+### 4. 本地自测（在 VPS 上）
+
+```bash
+sudo -u muse-ro /usr/local/bin/muse-patrol.sh
+```
+
+输出应只有：时间、主机名、运行时长、负载、CPU 数、内存/交换、磁盘占用、
+failed 的 systemd unit 名、监听 TCP 端口号（不含地址）、Top 进程名（不含参数）。
+如不想报端口号，安装前删掉脚本里 listening_tcp_ports 一节。
+
+## 验收标准（接入后由 Muse 配合验证）
+
+1. `ssh muse-ro@<host> id` 返回的仍是巡检输出，不是 uid 信息（强制命令生效）。
+2. `ssh -tt muse-ro@<host>` 无法获得交互终端。
+3. 脚本属主 root、权限 0755，`muse-ro` 不可写（步骤 2 的检查输出 OK）。
+4. `id muse-ro` 显示无 sudo、无 docker 组。
+5. 巡检输出不含 IP 地址、凭据、环境变量、进程参数。
+6. 删除 authorized_keys 那一行后，同一把钥匙无法再登录。
+
+## 连接信息与定期巡检的存储说明（需 TANG 决定）
+
+- 一次性手动巡检：地址/端口/用户名用完不落盘、不进长期记忆。
+- 定期自动巡检 + 异常提醒：调度任务必须保存地址、端口、用户名才能定时连接，
+  这与「不保存节点信息」有冲突。可选：
+  A. 只存在巡检任务配置里（不进 MEMORY.md、不进聊天记录之外的文档），撤销时一并删除；
+  B. 不做自动巡检，每次由 TANG 提供地址、手动触发。
+- 异常阈值（草案，接入后定）：磁盘占用 ≥85%、内存可用 <10%、load_1m 持续高于 CPU 数、
+  出现 failed unit、巡检连接失败。无异常不打扰。
