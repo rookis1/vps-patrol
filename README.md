@@ -2,8 +2,10 @@
 
 只读 VPS 巡检脚本 + 强制命令 SSH 锁定（档位二）安装与验收文档。
 
-- `muse-patrol.sh` — 巡检脚本 v1：无写入、无网络调用、无 sudo，
+- `muse-patrol.sh` — 巡检脚本 v2：无写入、无网络调用、无 sudo，
   不输出 IP、凭据、环境变量、进程参数。
+- `fail2ban-export.sh` / `.service` / `.timer` — 可选：root 定时导出 fail2ban
+  各 jail 封禁计数（不含被封 IP），供巡检脚本只读读取，巡检账号零额外权限。
 - `vps-patrol-install.md` — 安装步骤（从本仓库拉取脚本、sha256 校验）、
   安全边界与验收标准。
 

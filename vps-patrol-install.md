@@ -1,7 +1,7 @@
 # VPS 只读巡检（档位二：强制命令锁定）安装与验收
 
 状态：已在多台 VPS 上按本文档安装并验收通过（2026-12-17）。
-配套脚本：`muse-patrol.sh` v1（只读：无写入、无网络调用、无 sudo、不输出 IP/凭据/进程参数）。
+配套脚本：`muse-patrol.sh` v2（只读：无写入、无网络调用、无 sudo、不输出 IP/凭据/进程参数）。
 
 ## 安全边界
 
@@ -11,7 +11,9 @@
   拿不到 shell、不能转发端口、不能开 tty。即使客户端请求执行别的命令，也只会得到巡检输出。
 - 脚本必须 root 拥有、`muse-ro` 不可写；否则账号能改脚本，边界失效。
 - 撤销：删掉 `authorized_keys` 里那一行，访问立即失效。
-- v1 不查 Docker 容器（需要 docker 组或 sudo，都会放大权限）、不读日志、不查待更新包。
+- 不查 Docker 容器（需要 docker 组或 sudo，都会放大权限）、不读日志。v2 新增：是否需重启、
+  待更新包数量（只读本地 apt 缓存、无网络）、各挂载点 inode、NTP 同步状态、fail2ban 封禁计数
+  （经 root 定时导出摘要文件读取，见第 6 节；不含被封 IP）。
   容器若由 systemd 托管，挂掉会出现在 failed_units 里；要查容器状态需另行评估最小权限方案。
 
 ## 安装步骤（在 VPS 上以管理员身份执行）
@@ -34,14 +36,14 @@ id muse-ro   # 确认 groups 里只有 muse-ro 本身，无 sudo / docker
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/muse-patrol.sh -o /tmp/muse-patrol.sh
-echo "3909ccb95e46a55948a7a08e9a0b968cdb5122656f8019e761baeeb328cc4c6a  /tmp/muse-patrol.sh" | sha256sum -c -
+echo "8b422f82274fea9dc039856f22465f8ad6120c96eb6a4c0f12f16aad4585ac4f  /tmp/muse-patrol.sh" | sha256sum -c -
 sudo install -o root -g root -m 0755 /tmp/muse-patrol.sh /usr/local/bin/muse-patrol.sh
 rm /tmp/muse-patrol.sh
 ls -l /usr/local/bin/muse-patrol.sh
 sudo -u muse-ro test -w /usr/local/bin/muse-patrol.sh && echo "BAD: writable" || echo "OK: not writable"
 ```
 
-说明：sha256 校验值对应脚本 v1；脚本升级时仓库与本文档同步更新校验值，
+说明：sha256 校验值对应脚本 v2；脚本升级时仓库与本文档同步更新校验值，
 校验不通过不要安装，先核对仓库最新提交。更新脚本时重复本节即可（多台同一流程）。
 
 ### 3. 写入受限公钥
@@ -84,9 +86,38 @@ sudo sshd -T -C user=muse-ro,host=localhost,addr=127.0.0.1 | grep -i allowusers
 sudo -u muse-ro /usr/local/bin/muse-patrol.sh
 ```
 
-输出应只有：时间、主机名、运行时长、负载、CPU 数、内存/交换、磁盘占用、
-failed 的 systemd unit 名、监听 TCP 端口号（不含地址）、Top 进程名（不含参数）。
+输出应只有：时间、主机名、运行时长、负载、CPU 数、内存/交换、磁盘与 inode 占用、
+failed 的 systemd unit 名、监听 TCP 端口号（不含地址）、Top 进程名（不含参数）、
+是否需重启、待更新包数量、NTP 同步状态、fail2ban 封禁计数（未装导出器时为 unavailable）。
 如不想报端口号，安装前删掉脚本里 listening_tcp_ports 一节。
+
+### 6. （可选，装了 fail2ban 的机器）fail2ban 计数导出
+
+`fail2ban-client` 只有 root 能跑。不要给 `muse-ro` 开 sudo、不要加 adm 组；
+改用 root 定时器把各 jail 的封禁/失败**计数**（不含被封 IP）导出到
+`/var/lib/muse-patrol/fail2ban.txt`（0644），巡检脚本只读该文件，`muse-ro` 零额外权限。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/fail2ban-export.sh -o /tmp/fail2ban-export.sh
+echo "01f44befad450b36b665c85824f8be08cc390b9f6f3c83ef65264d8a0ee54414  /tmp/fail2ban-export.sh" | sha256sum -c -
+sudo install -o root -g root -m 0755 /tmp/fail2ban-export.sh /usr/local/bin/fail2ban-export.sh
+rm /tmp/fail2ban-export.sh
+curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/fail2ban-export.service -o /tmp/fail2ban-export.service
+curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/fail2ban-export.timer -o /tmp/fail2ban-export.timer
+sudo install -o root -g root -m 0644 /tmp/fail2ban-export.service /etc/systemd/system/fail2ban-export.service
+sudo install -o root -g root -m 0644 /tmp/fail2ban-export.timer /etc/systemd/system/fail2ban-export.timer
+rm /tmp/fail2ban-export.service /tmp/fail2ban-export.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now fail2ban-export.timer
+sudo systemctl start fail2ban-export.service
+cat /var/lib/muse-patrol/fail2ban.txt
+sudo -u muse-ro /usr/local/bin/muse-patrol.sh | sed -n '/--- fail2ban ---/,$p'
+```
+
+验收：导出文件只有时间戳和 `jail=<名> banned_now=… banned_total=… failed_now=… failed_total=…`
+计数行，无 IP；巡检输出 fail2ban 一节与导出文件一致；`id muse-ro` 仍无 sudo/adm/docker 组。
+撤销：`sudo systemctl disable --now fail2ban-export.timer` 并删三个文件与导出目录即可，
+巡检输出自动回到 `fail2ban=unavailable`。
 
 ## 排查：公钥被拒时
 

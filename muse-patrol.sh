@@ -1,5 +1,5 @@
 #!/bin/sh
-# muse-patrol.sh v1 — read-only VPS health snapshot for forced-command SSH.
+# muse-patrol.sh v2 — read-only VPS health snapshot for forced-command SSH.
 #
 # Security contract (review before installing):
 # - No writes, no network calls, no sudo, no package/service changes.
@@ -14,7 +14,7 @@ export PATH
 LC_ALL=C
 export LC_ALL
 
-echo "=== muse-patrol v1 ==="
+echo "=== muse-patrol v2 ==="
 echo "time_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
 echo "hostname=$(hostname 2>/dev/null)"
 
@@ -52,8 +52,8 @@ fi
 echo "--- disk ---"
 df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | \
   awk 'NR > 1 {printf "mount=%s used_pct=%s avail_gb=%.1f\n", $6, $5, $4/1048576}'
-df -P -i / 2>/dev/null | \
-  awk 'NR > 1 {printf "root_inode_used_pct=%s\n", $5}'
+df -P -i -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | \
+  awk 'NR > 1 {printf "inode_mount=%s inode_used_pct=%s\n", $6, $5}'
 
 # Failed systemd units (names only). Covers services that have died;
 # intentionally does not read journals or logs.
@@ -83,5 +83,34 @@ fi
 echo "--- top_processes ---"
 ps -eo comm=,%cpu=,%mem= --sort=-%cpu 2>/dev/null | head -n 5 | \
   awk '{printf "proc=%s cpu_pct=%s mem_pct=%s\n", $1, $2, $3}'
+
+# Reboot required (Debian/Ubuntu marker), pending package updates (count
+# only, no network: reads the local apt cache), NTP sync state.
+echo "--- maintenance ---"
+if [ -e /var/run/reboot-required ]; then
+  echo "reboot_required=yes"
+else
+  echo "reboot_required=no"
+fi
+if command -v apt >/dev/null 2>&1; then
+  upgradable=$(apt list --upgradable 2>/dev/null | grep -c '/')
+  echo "packages_upgradable=${upgradable:-unknown}"
+else
+  echo "packages_upgradable=unavailable_no_apt"
+fi
+if command -v timedatectl >/dev/null 2>&1; then
+  echo "ntp_synchronized=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+else
+  echo "ntp_synchronized=unavailable_no_timedatectl"
+fi
+
+# fail2ban summary exported by a root timer (counts only, no banned IPs).
+# Absent file = fail2ban not installed or exporter not set up on this host.
+echo "--- fail2ban ---"
+if [ -r /var/lib/muse-patrol/fail2ban.txt ]; then
+  cat /var/lib/muse-patrol/fail2ban.txt
+else
+  echo "fail2ban=unavailable"
+fi
 
 echo "=== end ==="

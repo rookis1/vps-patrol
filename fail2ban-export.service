@@ -1,0 +1,7 @@
+[Unit]
+Description=Export fail2ban jail counts for muse-patrol (counts only, no IPs)
+After=fail2ban.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/fail2ban-export.sh
