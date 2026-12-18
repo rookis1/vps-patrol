@@ -74,6 +74,18 @@ as_patrol() {
   fi
 }
 
+patrol_runner_ok() {
+  command -v runuser >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1
+}
+
+# Prints the effective AllowUsers line (possibly empty). Returns non-zero
+# when sshd -T itself fails, so callers must not mistake "could not check"
+# for "no whitelist".
+sshd_allowusers() {
+  out="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null)" || return 1
+  printf '%s\n' "$out" | grep -i '^allowusers' || true
+}
+
 # ask "question" -> 0 yes, 1 no. q aborts the whole installer.
 ask() {
   if [ "$ASSUME_YES" -eq 1 ]; then say "  [auto-yes] $1"; return 0; fi
@@ -146,11 +158,14 @@ env_report() {
   else
     say "  fail2ban:    not installed (exporter step will be skipped)"
   fi
-  allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
-  if [ -n "$allow" ]; then
-    say "  sshd:        $allow"
+  if allow="$(sshd_allowusers)"; then
+    if [ -n "$allow" ]; then
+      say "  sshd:        $allow"
+    else
+      say "  sshd:        no AllowUsers whitelist"
+    fi
   else
-    say "  sshd:        no AllowUsers whitelist"
+    say "  sshd:        WARNING could not run sshd -T; AllowUsers state unknown"
   fi
   command -v curl >/dev/null 2>&1 || die "curl is required but not found"
   say ""
@@ -180,8 +195,15 @@ step_script() {
     install -o root -g root -m 0755 "$tmp" "$PATROL_BIN" || { rm -f "$tmp"; return 0; }
   rm -f "$tmp"
   if [ "$DRY_RUN" -eq 0 ] && id "$PATROL_USER" >/dev/null 2>&1; then
-    if as_patrol test -w "$PATROL_BIN" 2>/dev/null; then
+    if ! patrol_runner_ok; then
+      die "cannot verify $PATROL_BIN writability: neither runuser nor sudo is available"
+    fi
+    as_patrol test -w "$PATROL_BIN" 2>/dev/null
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
       die "$PATROL_BIN is writable by $PATROL_USER — boundary broken, fix ownership/permissions"
+    elif [ "$rc" -ne 1 ]; then
+      die "could not verify $PATROL_BIN writability as $PATROL_USER (exit $rc)"
     fi
     say "  verified: not writable by $PATROL_USER"
   fi
@@ -191,12 +213,17 @@ step_key() {
   say "=== Step 3: restricted public key ==="
   ssh_dir="/home/$PATROL_USER/.ssh"
   auth="$ssh_dir/authorized_keys"
-  if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qF 'command="/usr/local/bin/muse-patrol.sh"' "$auth"; then
+  if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qxF "$RESTRICTED_KEY" "$auth"; then
     say "  restricted key already present in $auth, keeping it"
     chown "$PATROL_USER:$PATROL_USER" "$auth"; chmod 0600 "$auth"
     install -d -o "$PATROL_USER" -g "$PATROL_USER" -m 0700 "$ssh_dir"
     say "  verified ownership/permissions ($ssh_dir 0700, authorized_keys 0600)"
     return 0
+  fi
+  if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qF 'command="/usr/local/bin/muse-patrol.sh"' "$auth"; then
+    say "  WARNING: a forced-command key line exists but is not the current key."
+    say "  It will be left in place; remove it manually if it is stale, or the"
+    say "  old key keeps patrol access."
   fi
   run "create $ssh_dir (0700, owned by $PATROL_USER)" \
     install -d -o "$PATROL_USER" -g "$PATROL_USER" -m 0700 "$ssh_dir" || return 0
@@ -217,7 +244,11 @@ step_key() {
 
 step_allowusers() {
   say "=== Step 4: sshd AllowUsers whitelist ==="
-  allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
+  if ! allow="$(sshd_allowusers)"; then
+    say "  WARNING: sshd -T failed; cannot determine AllowUsers. Check manually:"
+    say "    sshd -T -C user=$PATROL_USER,host=localhost,addr=127.0.0.1 | grep -i allowusers"
+    return 0
+  fi
   if [ -z "$allow" ]; then
     say "  no AllowUsers whitelist; nothing to do"
     return 0
@@ -249,7 +280,7 @@ step_allowusers() {
     fi
     systemctl reload ssh || systemctl reload sshd || die "sshd reload failed; config is valid, reload manually"
     log "AllowUsers updated in $cfg (backup $backup)"
-    say "  done. Verify: $(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers')"
+    say "  done. Verify: $(sshd_allowusers)"
   else
     say "  [skipped] patrol login will be refused until $PATROL_USER is whitelisted"
   fi
@@ -299,16 +330,29 @@ self_test() {
     return 0
   fi
   say "  running patrol as $PATROL_USER:"
-  as_patrol "$PATROL_BIN" | sed 's/^/    /'
+  if patrol_runner_ok; then
+    patrol_out="$(as_patrol "$PATROL_BIN" 2>&1)"
+    patrol_rc=$?
+    printf '%s\n' "$patrol_out" | sed 's/^/    /'
+    [ "$patrol_rc" -eq 0 ] || say "  WARNING: patrol exited with status $patrol_rc"
+  else
+    say "  WARNING: neither runuser nor sudo available; cannot run patrol as $PATROL_USER"
+  fi
   say ""
   say "=== Acceptance checklist ==="
   check() { if eval "$2" >/dev/null 2>&1; then say "  [x] $1"; else say "  [ ] $1"; fi; }
   check "patrol script installed, root-owned" "[ -f $PATROL_BIN ] && [ \$(stat -c %U $PATROL_BIN) = root ]"
-  check "script not writable by $PATROL_USER" "! as_patrol test -w $PATROL_BIN"
-  check "restricted key present" "grep -qF 'command=\"/usr/local/bin/muse-patrol.sh\"' /home/$PATROL_USER/.ssh/authorized_keys"
+  if patrol_runner_ok; then
+    as_patrol test -w "$PATROL_BIN" 2>/dev/null
+    if [ $? -eq 1 ]; then say "  [x] script not writable by $PATROL_USER"; else say "  [ ] script not writable by $PATROL_USER"; fi
+  else
+    say "  [ ] script not writable by $PATROL_USER (unverified: no runuser/sudo)"
+  fi
+  check "restricted key present (exact current key)" "grep -qxF \"$RESTRICTED_KEY\" /home/$PATROL_USER/.ssh/authorized_keys"
   check "$PATROL_USER has no sudo/docker/adm group" "! id -nG $PATROL_USER | grep -Eq '(^| )(sudo|docker|adm)( |$)'"
-  allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
-  if [ -z "$allow" ]; then
+  if ! allow="$(sshd_allowusers)"; then
+    say "  [ ] AllowUsers state (unverified: sshd -T failed)"
+  elif [ -z "$allow" ]; then
     say "  [x] no AllowUsers whitelist blocking $PATROL_USER"
   else
     case " $allow " in
