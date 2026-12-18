@@ -22,7 +22,7 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/install.sh -o /tmp/install.sh
-echo "cb9985b60759c00a901e0d60b1dd77c9c8eeca3edb816f081673eb1e88a612da  /tmp/install.sh" | sha256sum -c -
+echo "bae928ece1f27bc7c85f18892d3c67f96526d1cb13a4c40bbe2a17c93b20c436  /tmp/install.sh" | sha256sum -c -
 sudo bash /tmp/install.sh --dry-run   # 先看计划，不动系统
 sudo bash /tmp/install.sh             # 交互式分步确认安装
 ```

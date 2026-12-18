@@ -382,7 +382,17 @@ self_test() {
   else
     say "  [ ] script not writable by $PATROL_USER (unverified: no runuser/sudo)"
   fi
-  check "restricted key present (exact current key)" "grep -qxF \"$RESTRICTED_KEY\" /home/$PATROL_USER/.ssh/authorized_keys"
+  if grep -qxF "$RESTRICTED_KEY" "/home/$PATROL_USER/.ssh/authorized_keys" 2>/dev/null; then
+    say "  [x] restricted key present (exact current key)"
+  else
+    say "  [ ] restricted key present (exact current key)"
+  fi
+  if patrol_runner_ok; then
+    as_patrol test -w "/home/$PATROL_USER/.ssh/authorized_keys" 2>/dev/null
+    if [ $? -eq 1 ]; then say "  [x] authorized_keys not writable by $PATROL_USER"; else say "  [ ] authorized_keys not writable by $PATROL_USER"; fi
+  else
+    say "  [ ] authorized_keys not writable by $PATROL_USER (unverified: no runuser/sudo)"
+  fi
   check "$PATROL_USER has no sudo/docker/adm group" "! id -nG $PATROL_USER | grep -Eq '(^| )(sudo|docker|adm)( |$)'"
   if ! allow="$(sshd_allowusers)"; then
     say "  [ ] AllowUsers state (unverified: sshd -T failed)"
