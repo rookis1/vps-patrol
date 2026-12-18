@@ -1,0 +1,362 @@
+#!/bin/bash
+# install.sh — interactive installer for muse-patrol (forced-command SSH patrol).
+#
+# What it does, step by step, asking before every change:
+#   1. Environment report (privileges, sshd AllowUsers, account, fail2ban)
+#   2. Create dedicated unprivileged user muse-ro (no sudo, no docker group)
+#   3. Download patrol script from the public repo, verify sha256, install
+#      root-owned and not writable by muse-ro
+#   4. Install the restricted public key (forced command, no shell/tty)
+#   5. If sshd AllowUsers exists and lacks muse-ro, offer to append it
+#      (backs up config first, validates with sshd -t before reload)
+#   6. If fail2ban is present, offer the counts exporter + systemd timer
+#   7. Self-test as muse-ro and print an acceptance checklist
+#
+# Usage:
+#   sudo bash install.sh [--dry-run] [--yes] [--uninstall]
+#     --dry-run    print the plan and every command, change nothing
+#     --yes        answer yes to every prompt (still verifies checksums)
+#     --uninstall  remove key line, exporter and timer (asks about account)
+#
+# Security notes:
+#   - Review this script before running it. It needs root because it
+#     creates a user and edits sshd config; the patrol itself never does.
+#   - Downloads are pinned by sha256 below; a mismatch aborts the install.
+#   - Nothing here grants muse-ro sudo, docker, adm, or a shell.
+
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+LC_ALL=C
+export LC_ALL
+
+REPO_RAW="https://raw.githubusercontent.com/rookis1/vps-patrol/main"
+PATROL_SHA256="8b422f82274fea9dc039856f22465f8ad6120c96eb6a4c0f12f16aad4585ac4f"
+EXPORTER_SHA256="01f44befad450b36b665c85824f8be08cc390b9f6f3c83ef65264d8a0ee54414"
+PATROL_USER="muse-ro"
+PATROL_BIN="/usr/local/bin/muse-patrol.sh"
+EXPORTER_BIN="/usr/local/bin/fail2ban-export.sh"
+RESTRICTED_KEY='command="/usr/local/bin/muse-patrol.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ/z7Xw82v7l2yZKmUUToZmORpCT41UqGWDNG1A3j97X hatch'
+
+DRY_RUN=0
+ASSUME_YES=0
+UNINSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)   DRY_RUN=1 ;;
+    --yes|-y)    ASSUME_YES=1 ;;
+    --uninstall) UNINSTALL=1 ;;
+    -h|--help)
+      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+LOG_FILE="/var/log/muse-patrol-install.log"
+if [ "$DRY_RUN" -eq 1 ] || [ ! -w "$(dirname "$LOG_FILE")" ]; then
+  LOG_FILE="/tmp/muse-patrol-install.log"
+fi
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE" 2>/dev/null || true; }
+say() { echo "$*"; log "$*"; }
+die() { say "ERROR: $*"; exit 1; }
+
+# ask "question" -> 0 yes, 1 no. q aborts the whole installer.
+ask() {
+  if [ "$ASSUME_YES" -eq 1 ]; then say "  [auto-yes] $1"; return 0; fi
+  while true; do
+    printf "  %s [y/n/q] " "$1"
+    read -r ans </dev/tty || ans="q"
+    case "$ans" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO)   return 1 ;;
+      q|Q) say "Aborted by user. Nothing further was changed."; exit 0 ;;
+      *) echo "  please answer y, n, or q" ;;
+    esac
+  done
+}
+
+# run "description" cmd... — shows the command, asks, then executes.
+# In dry-run mode it only prints.
+run() {
+  desc="$1"; shift
+  say "  -> $desc"
+  say "     \$ $*"
+  if [ "$DRY_RUN" -eq 1 ]; then say "     [dry-run, skipped]"; return 0; fi
+  if ask "Run this step?"; then
+    log "RUN: $*"
+    "$@" || die "step failed: $desc"
+  else
+    say "     [skipped by user]"
+    return 1
+  fi
+}
+
+require_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    die "please run as root (sudo bash install.sh). Current user: $(id -un)"
+  fi
+}
+
+fetch_verified() {
+  # fetch_verified <url> <sha256> <dest>
+  url="$1"; want="$2"; dest="$3"
+  say "  -> download $url"
+  if [ "$DRY_RUN" -eq 1 ]; then say "     [dry-run, skipped]"; return 0; fi
+  curl -fsSL "$url" -o "$dest" || die "download failed: $url"
+  got="$(sha256sum "$dest" | awk '{print $1}')"
+  if [ "$got" != "$want" ]; then
+    rm -f "$dest"
+    die "sha256 mismatch for $url (got $got, want $want). Aborting; do not install."
+  fi
+  say "     sha256 OK"
+}
+
+env_report() {
+  say ""
+  say "=== Environment report ==="
+  say "  host:        $(hostname 2>/dev/null || echo unknown)"
+  say "  running as:  $(id -un) (uid $(id -u))"
+  if id "$PATROL_USER" >/dev/null 2>&1; then
+    say "  user $PATROL_USER: exists ($(id "$PATROL_USER"))"
+  else
+    say "  user $PATROL_USER: not present yet"
+  fi
+  if [ -f "$PATROL_BIN" ]; then
+    ver="$(grep -m1 -o 'muse-patrol v[0-9]*' "$PATROL_BIN" 2>/dev/null || echo unknown)"
+    say "  patrol script: installed ($ver)"
+  else
+    say "  patrol script: not installed"
+  fi
+  if command -v fail2ban-client >/dev/null 2>&1; then
+    say "  fail2ban:    installed"
+  else
+    say "  fail2ban:    not installed (exporter step will be skipped)"
+  fi
+  allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
+  if [ -n "$allow" ]; then
+    say "  sshd:        $allow"
+  else
+    say "  sshd:        no AllowUsers whitelist"
+  fi
+  command -v curl >/dev/null 2>&1 || die "curl is required but not found"
+  say ""
+}
+
+step_user() {
+  say "=== Step 1: dedicated user $PATROL_USER ==="
+  if id "$PATROL_USER" >/dev/null 2>&1; then
+    say "  already exists, keeping it. Groups: $(id -nG "$PATROL_USER")"
+    case " $(id -nG "$PATROL_USER") " in
+      *" sudo "*|*" docker "*|*" adm "*)
+        say "  WARNING: $PATROL_USER is in a privileged group. Remove it before relying on the read-only boundary." ;;
+    esac
+    return 0
+  fi
+  run "create user (shell /bin/sh so sshd runs the forced command; no interactive shell is reachable)" \
+    useradd --create-home --shell /bin/sh "$PATROL_USER" || return 0
+  run "lock password to '*' (key login still works; '!' would block keys on some distros)" \
+    usermod --password '*' "$PATROL_USER" || true
+}
+
+step_script() {
+  say "=== Step 2: patrol script ==="
+  tmp="$(mktemp /tmp/muse-patrol.XXXXXX.sh)"
+  fetch_verified "$REPO_RAW/muse-patrol.sh" "$PATROL_SHA256" "$tmp"
+  run "install root-owned, mode 0755" \
+    install -o root -g root -m 0755 "$tmp" "$PATROL_BIN" || { rm -f "$tmp"; return 0; }
+  rm -f "$tmp"
+  if [ "$DRY_RUN" -eq 0 ] && id "$PATROL_USER" >/dev/null 2>&1; then
+    if sudo -u "$PATROL_USER" test -w "$PATROL_BIN" 2>/dev/null; then
+      die "$PATROL_BIN is writable by $PATROL_USER — boundary broken, fix ownership/permissions"
+    fi
+    say "  verified: not writable by $PATROL_USER"
+  fi
+}
+
+step_key() {
+  say "=== Step 3: restricted public key ==="
+  ssh_dir="/home/$PATROL_USER/.ssh"
+  auth="$ssh_dir/authorized_keys"
+  if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qF 'command="/usr/local/bin/muse-patrol.sh"' "$auth"; then
+    say "  restricted key already present in $auth, keeping it"
+    return 0
+  fi
+  run "create $ssh_dir (0700, owned by $PATROL_USER)" \
+    install -d -o "$PATROL_USER" -g "$PATROL_USER" -m 0700 "$ssh_dir" || return 0
+  say "  -> append restricted key line to $auth"
+  say "     $RESTRICTED_KEY"
+  if [ "$DRY_RUN" -eq 1 ]; then say "     [dry-run, skipped]"; return 0; fi
+  if ask "Write this key line?"; then
+    printf '%s\n' "$RESTRICTED_KEY" >> "$auth" || die "cannot write $auth"
+    chown "$PATROL_USER:$PATROL_USER" "$auth"
+    chmod 0600 "$auth"
+    log "key line written to $auth"
+    say "     done (0600, owned by $PATROL_USER)"
+  else
+    say "     [skipped by user]"
+  fi
+}
+
+step_allowusers() {
+  say "=== Step 4: sshd AllowUsers whitelist ==="
+  allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
+  if [ -z "$allow" ]; then
+    say "  no AllowUsers whitelist; nothing to do"
+    return 0
+  fi
+  case " $allow " in
+    *" $PATROL_USER "*)
+      say "  $PATROL_USER already in AllowUsers; nothing to do"
+      return 0 ;;
+  esac
+  say "  current: $allow"
+  say "  $PATROL_USER is NOT whitelisted — key login would be refused."
+  cfg="$(grep -RIlE '^[[:space:]]*AllowUsers' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | head -n 1)"
+  [ -n "$cfg" ] || die "AllowUsers is set but its config file was not found; add $PATROL_USER manually"
+  say "  config file: $cfg"
+  say "  NOTE: keep your current admin session open until you verify a new login works."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "  [dry-run] would back up $cfg, append $PATROL_USER to its AllowUsers line,"
+    say "            run sshd -t, then systemctl reload ssh"
+    return 0
+  fi
+  if ask "Append $PATROL_USER to AllowUsers in $cfg (with backup)?"; then
+    backup="$cfg.bak.$(date '+%Y%m%d%H%M%S')"
+    cp -a "$cfg" "$backup" || die "backup failed"
+    say "  backup: $backup"
+    sed -i -E "s/^([[:space:]]*AllowUsers[[:space:]]+.*)$/\1 $PATROL_USER/" "$cfg"
+    if ! sshd -t; then
+      cp -a "$backup" "$cfg"
+      die "sshd -t failed; restored $cfg from backup"
+    fi
+    systemctl reload ssh || systemctl reload sshd || die "sshd reload failed; config is valid, reload manually"
+    log "AllowUsers updated in $cfg (backup $backup)"
+    say "  done. Verify: $(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers')"
+  else
+    say "  [skipped] patrol login will be refused until $PATROL_USER is whitelisted"
+  fi
+}
+
+step_fail2ban() {
+  say "=== Step 5: fail2ban counts exporter (optional) ==="
+  if ! command -v fail2ban-client >/dev/null 2>&1; then
+    say "  fail2ban not installed; skipping (patrol reports fail2ban=unavailable)"
+    return 0
+  fi
+  if ! ask "Install the root timer that exports jail ban counts (no IPs) for the patrol?"; then
+    say "  [skipped by user]"
+    return 0
+  fi
+  tmp="$(mktemp /tmp/fail2ban-export.XXXXXX.sh)"
+  fetch_verified "$REPO_RAW/fail2ban-export.sh" "$EXPORTER_SHA256" "$tmp"
+  run "install exporter root-owned, mode 0755" \
+    install -o root -g root -m 0755 "$tmp" "$EXPORTER_BIN" || { rm -f "$tmp"; return 0; }
+  rm -f "$tmp"
+  for unit in fail2ban-export.service fail2ban-export.timer; do
+    utmp="$(mktemp /tmp/$unit.XXXXXX)"
+    say "  -> download $REPO_RAW/$unit"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      curl -fsSL "$REPO_RAW/$unit" -o "$utmp" || die "download failed: $unit"
+    fi
+    run "install /etc/systemd/system/$unit" \
+      install -o root -g root -m 0644 "$utmp" "/etc/systemd/system/$unit" || true
+    rm -f "$utmp"
+  done
+  run "reload systemd units" systemctl daemon-reload || return 0
+  run "enable and start the 10-minute export timer" \
+    systemctl enable --now fail2ban-export.timer || return 0
+  run "run one export now" systemctl start fail2ban-export.service || return 0
+  if [ "$DRY_RUN" -eq 0 ] && [ -r /var/lib/muse-patrol/fail2ban.txt ]; then
+    say "  export file:"
+    sed 's/^/    /' /var/lib/muse-patrol/fail2ban.txt
+  fi
+}
+
+self_test() {
+  say "=== Self-test ==="
+  if [ "$DRY_RUN" -eq 1 ]; then say "  [dry-run, skipped]"; return 0; fi
+  if ! id "$PATROL_USER" >/dev/null 2>&1; then
+    say "  $PATROL_USER does not exist; self-test skipped"
+    return 0
+  fi
+  say "  running patrol as $PATROL_USER:"
+  sudo -u "$PATROL_USER" "$PATROL_BIN" | sed 's/^/    /'
+  say ""
+  say "=== Acceptance checklist ==="
+  check() { if eval "$2" >/dev/null 2>&1; then say "  [x] $1"; else say "  [ ] $1"; fi; }
+  check "patrol script installed, root-owned" "[ -f $PATROL_BIN ] && [ \$(stat -c %U $PATROL_BIN) = root ]"
+  check "script not writable by $PATROL_USER" "! sudo -u $PATROL_USER test -w $PATROL_BIN"
+  check "restricted key present" "grep -qF 'command=\"/usr/local/bin/muse-patrol.sh\"' /home/$PATROL_USER/.ssh/authorized_keys"
+  check "$PATROL_USER has no sudo/docker/adm group" "! id -nG $PATROL_USER | grep -Eq '(^| )(sudo|docker|adm)( |$)'"
+  allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
+  if [ -z "$allow" ]; then
+    say "  [x] no AllowUsers whitelist blocking $PATROL_USER"
+  else
+    case " $allow " in
+      *" $PATROL_USER "*) say "  [x] $PATROL_USER in AllowUsers" ;;
+      *) say "  [ ] $PATROL_USER in AllowUsers  <-- login will be refused" ;;
+    esac
+  fi
+  if command -v fail2ban-client >/dev/null 2>&1; then
+    check "fail2ban export file present" "[ -r /var/lib/muse-patrol/fail2ban.txt ]"
+    check "fail2ban-export.timer active" "systemctl is-active --quiet fail2ban-export.timer"
+  fi
+  say ""
+  say "Remote acceptance (from the patrol side): ssh $PATROL_USER@<host> id"
+  say "must return patrol output, not uid information."
+}
+
+do_uninstall() {
+  say "=== Uninstall ==="
+  auth="/home/$PATROL_USER/.ssh/authorized_keys"
+  if [ -f "$auth" ] && grep -qF 'command="/usr/local/bin/muse-patrol.sh"' "$auth"; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      say "  [dry-run] would remove the restricted key line from $auth"
+    elif ask "Remove the restricted key line from $auth? (access stops immediately)"; then
+      sed -i '\|command="/usr/local/bin/muse-patrol.sh"|d' "$auth"
+      log "key line removed from $auth"
+      say "  key removed"
+    fi
+  else
+    say "  no restricted key line found"
+  fi
+  if systemctl list-unit-files fail2ban-export.timer >/dev/null 2>&1; then
+    run "disable fail2ban-export.timer" systemctl disable --now fail2ban-export.timer || true
+    run "remove exporter units and script" \
+      rm -f /etc/systemd/system/fail2ban-export.service /etc/systemd/system/fail2ban-export.timer "$EXPORTER_BIN" || true
+    run "reload systemd units" systemctl daemon-reload || true
+    run "remove exported counts" rm -rf /var/lib/muse-patrol || true
+  fi
+  if ask "Also remove $PATROL_BIN?"; then
+    run "remove patrol script" rm -f "$PATROL_BIN" || true
+  fi
+  if id "$PATROL_USER" >/dev/null 2>&1 && ask "Also delete user $PATROL_USER and its home directory?"; then
+    run "delete user $PATROL_USER" userdel --remove "$PATROL_USER" || true
+  fi
+  say "Uninstall finished. Log: $LOG_FILE"
+}
+
+main() {
+  say "muse-patrol interactive installer"
+  [ "$DRY_RUN" -eq 1 ] && say "(dry-run: nothing will be changed)"
+  log "installer started (dry_run=$DRY_RUN yes=$ASSUME_YES uninstall=$UNINSTALL)"
+  if [ "$DRY_RUN" -eq 0 ]; then require_root; fi
+  env_report
+  if [ "$UNINSTALL" -eq 1 ]; then
+    do_uninstall
+    exit 0
+  fi
+  step_user
+  step_script
+  step_key
+  step_allowusers
+  step_fail2ban
+  self_test
+  say ""
+  say "Done. Log: $LOG_FILE"
+  log "installer finished"
+}
+
+main

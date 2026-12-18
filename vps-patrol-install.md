@@ -16,7 +16,26 @@
   （经 root 定时导出摘要文件读取，见第 6 节；不含被封 IP）。
   容器若由 systemd 托管，挂掉会出现在 failed_units 里；要查容器状态需另行评估最小权限方案。
 
-## 安装步骤（在 VPS 上以管理员身份执行）
+## 快速安装（推荐：交互式一键脚本）
+
+先在浏览器打开仓库审阅 `install.sh` 全文，确认后再在 VPS 上执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/install.sh -o /tmp/install.sh
+echo "7fad6e7c9a293c2f7fe58063dc870f585560e1d291d927c58db266bd60c28e6c  /tmp/install.sh" | sha256sum -c -
+sudo bash /tmp/install.sh --dry-run   # 先看计划，不动系统
+sudo bash /tmp/install.sh             # 交互式分步确认安装
+```
+
+安装器自动完成：环境报告、建 `muse-ro` 账号、拉脚本并校验 sha256、写受限公钥、
+检测 sshd AllowUsers（缺 `muse-ro` 时询问追加，改前备份、`sshd -t` 校验后 reload）、
+检测到 fail2ban 时询问装计数导出器、最后以 `muse-ro` 自测并打印验收清单。
+每一步执行前显示命令并等待确认（y 执行 / n 跳过 / q 退出）；`--yes` 全自动；
+`--uninstall` 撤销（删公钥行、导出器与 timer，账号与脚本单独询问）。
+全程日志 `/var/log/muse-patrol-install.log`。已装好的机器重跑是幂等的，
+可用来升级脚本或补装导出器。下面的手动步骤保留作对照与排障参考。
+
+## 手动安装步骤（对照/排障参考，在 VPS 上以管理员身份执行）
 
 ### 1. 建专用账号
 
