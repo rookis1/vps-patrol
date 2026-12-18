@@ -33,6 +33,8 @@ export LC_ALL
 REPO_RAW="https://raw.githubusercontent.com/rookis1/vps-patrol/main"
 PATROL_SHA256="8b422f82274fea9dc039856f22465f8ad6120c96eb6a4c0f12f16aad4585ac4f"
 EXPORTER_SHA256="01f44befad450b36b665c85824f8be08cc390b9f6f3c83ef65264d8a0ee54414"
+SERVICE_SHA256="5201b6fbcc666e4d0c017c569b4df2771d999f849a6e1ee3e3eab35e82f4f659"
+TIMER_SHA256="7d0c1dbfc6c12371b804628da443e10a250f0e8188cd110c4e6bf016b6fcd9cc"
 PATROL_USER="muse-ro"
 PATROL_BIN="/usr/local/bin/muse-patrol.sh"
 EXPORTER_BIN="/usr/local/bin/fail2ban-export.sh"
@@ -61,6 +63,16 @@ fi
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE" 2>/dev/null || true; }
 say() { echo "$*"; log "$*"; }
 die() { say "ERROR: $*"; exit 1; }
+# run a command as the patrol user without depending on sudo being installed
+as_patrol() {
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$PATROL_USER" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$PATROL_USER" "$@"
+  else
+    return 127
+  fi
+}
 
 # ask "question" -> 0 yes, 1 no. q aborts the whole installer.
 ask() {
@@ -168,7 +180,7 @@ step_script() {
     install -o root -g root -m 0755 "$tmp" "$PATROL_BIN" || { rm -f "$tmp"; return 0; }
   rm -f "$tmp"
   if [ "$DRY_RUN" -eq 0 ] && id "$PATROL_USER" >/dev/null 2>&1; then
-    if sudo -u "$PATROL_USER" test -w "$PATROL_BIN" 2>/dev/null; then
+    if as_patrol test -w "$PATROL_BIN" 2>/dev/null; then
       die "$PATROL_BIN is writable by $PATROL_USER — boundary broken, fix ownership/permissions"
     fi
     say "  verified: not writable by $PATROL_USER"
@@ -181,6 +193,9 @@ step_key() {
   auth="$ssh_dir/authorized_keys"
   if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qF 'command="/usr/local/bin/muse-patrol.sh"' "$auth"; then
     say "  restricted key already present in $auth, keeping it"
+    chown "$PATROL_USER:$PATROL_USER" "$auth"; chmod 0600 "$auth"
+    install -d -o "$PATROL_USER" -g "$PATROL_USER" -m 0700 "$ssh_dir"
+    say "  verified ownership/permissions ($ssh_dir 0700, authorized_keys 0600)"
     return 0
   fi
   run "create $ssh_dir (0700, owned by $PATROL_USER)" \
@@ -189,6 +204,7 @@ step_key() {
   say "     $RESTRICTED_KEY"
   if [ "$DRY_RUN" -eq 1 ]; then say "     [dry-run, skipped]"; return 0; fi
   if ask "Write this key line?"; then
+    if [ -s "$auth" ] && [ -n "$(tail -c 1 "$auth")" ]; then printf '\n' >> "$auth"; fi
     printf '%s\n' "$RESTRICTED_KEY" >> "$auth" || die "cannot write $auth"
     chown "$PATROL_USER:$PATROL_USER" "$auth"
     chmod 0600 "$auth"
@@ -245,7 +261,7 @@ step_fail2ban() {
     say "  fail2ban not installed; skipping (patrol reports fail2ban=unavailable)"
     return 0
   fi
-  if ! ask "Install the root timer that exports jail ban counts (no IPs) for the patrol?"; then
+  if [ "$DRY_RUN" -eq 0 ] && ! ask "Install the root timer that exports jail ban counts (no IPs) for the patrol?"; then
     say "  [skipped by user]"
     return 0
   fi
@@ -256,10 +272,11 @@ step_fail2ban() {
   rm -f "$tmp"
   for unit in fail2ban-export.service fail2ban-export.timer; do
     utmp="$(mktemp /tmp/$unit.XXXXXX)"
-    say "  -> download $REPO_RAW/$unit"
-    if [ "$DRY_RUN" -eq 0 ]; then
-      curl -fsSL "$REPO_RAW/$unit" -o "$utmp" || die "download failed: $unit"
-    fi
+    case "$unit" in
+      *.service) unit_sha="$SERVICE_SHA256" ;;
+      *.timer)   unit_sha="$TIMER_SHA256" ;;
+    esac
+    fetch_verified "$REPO_RAW/$unit" "$unit_sha" "$utmp"
     run "install /etc/systemd/system/$unit" \
       install -o root -g root -m 0644 "$utmp" "/etc/systemd/system/$unit" || true
     rm -f "$utmp"
@@ -282,12 +299,12 @@ self_test() {
     return 0
   fi
   say "  running patrol as $PATROL_USER:"
-  sudo -u "$PATROL_USER" "$PATROL_BIN" | sed 's/^/    /'
+  as_patrol "$PATROL_BIN" | sed 's/^/    /'
   say ""
   say "=== Acceptance checklist ==="
   check() { if eval "$2" >/dev/null 2>&1; then say "  [x] $1"; else say "  [ ] $1"; fi; }
   check "patrol script installed, root-owned" "[ -f $PATROL_BIN ] && [ \$(stat -c %U $PATROL_BIN) = root ]"
-  check "script not writable by $PATROL_USER" "! sudo -u $PATROL_USER test -w $PATROL_BIN"
+  check "script not writable by $PATROL_USER" "! as_patrol test -w $PATROL_BIN"
   check "restricted key present" "grep -qF 'command=\"/usr/local/bin/muse-patrol.sh\"' /home/$PATROL_USER/.ssh/authorized_keys"
   check "$PATROL_USER has no sudo/docker/adm group" "! id -nG $PATROL_USER | grep -Eq '(^| )(sudo|docker|adm)( |$)'"
   allow="$(sshd -T -C "user=$PATROL_USER,host=localhost,addr=127.0.0.1" 2>/dev/null | grep -i '^allowusers' || true)"
@@ -332,7 +349,9 @@ do_uninstall() {
   if ask "Also remove $PATROL_BIN?"; then
     run "remove patrol script" rm -f "$PATROL_BIN" || true
   fi
-  if id "$PATROL_USER" >/dev/null 2>&1 && ask "Also delete user $PATROL_USER and its home directory?"; then
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    say "  keeping user $PATROL_USER (--yes never auto-deletes the account; rerun interactively to remove it)"
+  elif id "$PATROL_USER" >/dev/null 2>&1 && ask "Also delete user $PATROL_USER and its home directory?"; then
     run "delete user $PATROL_USER" userdel --remove "$PATROL_USER" || true
   fi
   say "Uninstall finished. Log: $LOG_FILE"
