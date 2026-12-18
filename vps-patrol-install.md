@@ -22,7 +22,7 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rookis1/vps-patrol/main/install.sh -o /tmp/install.sh
-echo "c38b8e9cc68861b0f8a35e365d7c0d0c93dc41780988fd624047313856d8de07  /tmp/install.sh" | sha256sum -c -
+echo "6d067d0bc7bf3fb909ab2df67e29a5e73ea4f7c3a21f5b9ba0b306b34af4e778  /tmp/install.sh" | sha256sum -c -
 sudo bash /tmp/install.sh --dry-run   # 先看计划，不动系统
 sudo bash /tmp/install.sh             # 交互式分步确认安装
 ```
@@ -32,7 +32,13 @@ sudo bash /tmp/install.sh             # 交互式分步确认安装
 检测到 fail2ban 时询问装计数导出器、最后以 `muse-ro` 自测并打印验收清单。
 每一步执行前显示命令并等待确认（y 执行 / n 跳过 / q 退出）；`--yes` 全自动；
 `--uninstall` 撤销（删公钥行、导出器与 timer，账号与脚本单独询问）。
-全程日志 `/var/log/muse-patrol-install.log`。已装好的机器重跑是幂等的，
+全程日志 `/var/log/muse-patrol-install.log`。
+加固（2026-12-18 按外部审计建议整改）：公钥行改用 OpenSSH `restrict` 选项；
+`.ssh` 与 `authorized_keys` 由 root 托管（root:muse-ro、0750/0640），muse-ro 不可改写自身公钥；
+可选安装 sshd `Match User muse-ro` 双重锁定（ForceCommand + 禁转发/TTY，写
+`/etc/ssh/sshd_config.d/99-muse-ro.conf`，`sshd -t` 校验失败自动回滚）；
+fail2ban 导出目录/文件收紧为 root:muse-ro 0750/0640，导出服务加 systemd 沙箱。
+已装机器重跑安装器即可迁移（旧强制命令公钥行会被当前行替换）。已装好的机器重跑是幂等的，
 可用来升级脚本或补装导出器。下面的手动步骤保留作对照与排障参考。
 
 ## 手动安装步骤（对照/排障参考，在 VPS 上以管理员身份执行）

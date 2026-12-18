@@ -5,3 +5,11 @@ After=fail2ban.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/fail2ban-export.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/muse-patrol
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX

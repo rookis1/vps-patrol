@@ -1,11 +1,11 @@
 #!/bin/sh
 # fail2ban-export.sh — run as root via systemd timer (see install doc).
 # Writes jail ban/failure COUNTS only (never banned IP addresses) to a
-# world-readable summary file that the unprivileged patrol script reads.
+# summary file readable only by root and muse-ro (0640) that the unprivileged patrol script reads.
 # This keeps muse-ro at zero extra privilege: no sudo, no adm group,
 # no access to the fail2ban socket or logs.
 
-set -eu
+set -euf
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 LC_ALL=C
@@ -16,6 +16,8 @@ OUT_FILE="$OUT_DIR/fail2ban.txt"
 TMP_FILE="$OUT_DIR/.fail2ban.txt.tmp"
 
 mkdir -p "$OUT_DIR"
+chown root:muse-ro "$OUT_DIR" 2>/dev/null || true
+chmod 0750 "$OUT_DIR"
 
 {
   echo "fail2ban_exported_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -37,5 +39,6 @@ mkdir -p "$OUT_DIR"
   fi
 } > "$TMP_FILE"
 
-chmod 0644 "$TMP_FILE"
+chown root:muse-ro "$TMP_FILE" 2>/dev/null || true
+chmod 0640 "$TMP_FILE"
 mv "$TMP_FILE" "$OUT_FILE"

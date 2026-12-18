@@ -32,13 +32,13 @@ export LC_ALL
 
 REPO_RAW="https://raw.githubusercontent.com/rookis1/vps-patrol/main"
 PATROL_SHA256="8b422f82274fea9dc039856f22465f8ad6120c96eb6a4c0f12f16aad4585ac4f"
-EXPORTER_SHA256="01f44befad450b36b665c85824f8be08cc390b9f6f3c83ef65264d8a0ee54414"
-SERVICE_SHA256="5201b6fbcc666e4d0c017c569b4df2771d999f849a6e1ee3e3eab35e82f4f659"
+EXPORTER_SHA256="fe145b93c028e4dda850c4bb091c208d1e2c41c1f3a0c1ea35cafc7fe956478f"
+SERVICE_SHA256="cadf5e0a2547a22793086e57ae0db2251f55d8f62657a5e00d9509bf3c510810"
 TIMER_SHA256="7d0c1dbfc6c12371b804628da443e10a250f0e8188cd110c4e6bf016b6fcd9cc"
 PATROL_USER="muse-ro"
 PATROL_BIN="/usr/local/bin/muse-patrol.sh"
 EXPORTER_BIN="/usr/local/bin/fail2ban-export.sh"
-RESTRICTED_KEY='command="/usr/local/bin/muse-patrol.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ/z7Xw82v7l2yZKmUUToZmORpCT41UqGWDNG1A3j97X hatch'
+RESTRICTED_KEY='restrict,command="/usr/local/bin/muse-patrol.sh" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ/z7Xw82v7l2yZKmUUToZmORpCT41UqGWDNG1A3j97X hatch'
 
 DRY_RUN=0
 ASSUME_YES=0
@@ -215,28 +215,30 @@ step_key() {
   auth="$ssh_dir/authorized_keys"
   if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qxF "$RESTRICTED_KEY" "$auth"; then
     say "  restricted key already present in $auth, keeping it"
-    chown "$PATROL_USER:$PATROL_USER" "$auth"; chmod 0600 "$auth"
-    install -d -o "$PATROL_USER" -g "$PATROL_USER" -m 0700 "$ssh_dir"
-    say "  verified ownership/permissions ($ssh_dir 0700, authorized_keys 0600)"
+    install -d -o root -g "$PATROL_USER" -m 0750 "$ssh_dir"
+    chown "root:$PATROL_USER" "$auth"; chmod 0640 "$auth"
+    say "  verified ownership/permissions ($ssh_dir root:$PATROL_USER 0750, authorized_keys root:$PATROL_USER 0640, not writable by $PATROL_USER)"
     return 0
   fi
   if [ "$DRY_RUN" -eq 0 ] && [ -f "$auth" ] && grep -qF 'command="/usr/local/bin/muse-patrol.sh"' "$auth"; then
-    say "  WARNING: a forced-command key line exists but is not the current key."
-    say "  It will be left in place; remove it manually if it is stale, or the"
-    say "  old key keeps patrol access."
+    say "  NOTE: an older forced-command key line exists; writing the current"
+    say "  line below will replace all forced-command patrol lines in $auth."
   fi
-  run "create $ssh_dir (0700, owned by $PATROL_USER)" \
-    install -d -o "$PATROL_USER" -g "$PATROL_USER" -m 0700 "$ssh_dir" || return 0
+  run "create $ssh_dir (0750, root:$PATROL_USER so $PATROL_USER cannot rewrite its own keys)" \
+    install -d -o root -g "$PATROL_USER" -m 0750 "$ssh_dir" || return 0
   say "  -> append restricted key line to $auth"
   say "     $RESTRICTED_KEY"
   if [ "$DRY_RUN" -eq 1 ]; then say "     [dry-run, skipped]"; return 0; fi
   if ask "Write this key line?"; then
+    if [ -f "$auth" ]; then
+      sed -i '\|command="/usr/local/bin/muse-patrol.sh"|d' "$auth"
+    fi
     if [ -s "$auth" ] && [ -n "$(tail -c 1 "$auth")" ]; then printf '\n' >> "$auth"; fi
     printf '%s\n' "$RESTRICTED_KEY" >> "$auth" || die "cannot write $auth"
-    chown "$PATROL_USER:$PATROL_USER" "$auth"
-    chmod 0600 "$auth"
+    chown "root:$PATROL_USER" "$auth"
+    chmod 0640 "$auth"
     log "key line written to $auth"
-    say "     done (0600, owned by $PATROL_USER)"
+    say "     done (0640, root:$PATROL_USER, not writable by $PATROL_USER)"
   else
     say "     [skipped by user]"
   fi
@@ -264,6 +266,8 @@ step_allowusers() {
   [ -n "$cfg" ] || die "AllowUsers is set but its config file was not found; add $PATROL_USER manually"
   say "  config file: $cfg"
   say "  NOTE: keep your current admin session open until you verify a new login works."
+  say "  If $cfg uses Match blocks or trailing comments on AllowUsers lines,"
+  say "  answer n here and add $PATROL_USER manually instead."
   if [ "$DRY_RUN" -eq 1 ]; then
     say "  [dry-run] would back up $cfg, append $PATROL_USER to its AllowUsers line,"
     say "            run sshd -t, then systemctl reload ssh"
@@ -284,6 +288,36 @@ step_allowusers() {
   else
     say "  [skipped] patrol login will be refused until $PATROL_USER is whitelisted"
   fi
+}
+
+step_sshd_match() {
+  say "=== Step 4b: sshd Match block (defense in depth, optional) ==="
+  conf="/etc/ssh/sshd_config.d/99-muse-ro.conf"
+  if [ ! -d /etc/ssh/sshd_config.d ] || ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config 2>/dev/null; then
+    say "  sshd_config.d Include not found; skipping (key-level restrict still applies)"
+    return 0
+  fi
+  say "  -> write $conf with Match User $PATROL_USER ForceCommand + forwarding/TTY off"
+  if [ "$DRY_RUN" -eq 1 ]; then say "     [dry-run, skipped]"; return 0; fi
+  if ! ask "Install the sshd Match block?"; then say "  [skipped by user]"; return 0; fi
+  cat > "$conf" <<EOF2
+Match User $PATROL_USER
+    ForceCommand $PATROL_BIN
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    GatewayPorts no
+    PermitTTY no
+EOF2
+  chmod 0644 "$conf"
+  if ! sshd -t; then
+    rm -f "$conf"
+    die "sshd -t failed with $conf; removed it, sshd config unchanged"
+  fi
+  systemctl reload ssh || systemctl reload sshd || die "sshd reload failed; config is valid, reload manually"
+  log "sshd Match block installed at $conf"
+  say "  done. Keep your admin session open and verify a new admin login still works."
 }
 
 step_fail2ban() {
@@ -390,6 +424,9 @@ do_uninstall() {
     run "reload systemd units" systemctl daemon-reload || true
     run "remove exported counts" rm -rf /var/lib/muse-patrol || true
   fi
+  if [ -f /etc/ssh/sshd_config.d/99-muse-ro.conf ]; then
+    run "remove sshd Match block and reload sshd" bash -c 'rm -f /etc/ssh/sshd_config.d/99-muse-ro.conf && sshd -t && (systemctl reload ssh || systemctl reload sshd)' || true
+  fi
   if ask "Also remove $PATROL_BIN?"; then
     run "remove patrol script" rm -f "$PATROL_BIN" || true
   fi
@@ -415,6 +452,7 @@ main() {
   step_script
   step_key
   step_allowusers
+  step_sshd_match
   step_fail2ban
   self_test
   say ""
